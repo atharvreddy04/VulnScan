@@ -26,7 +26,7 @@ import {
 } from "lucide-react";
 import { vulnScanApi } from "./services/api";
 
-const STORAGE_KEY = "vulnscan_telemetry_v4";
+const STORAGE_KEY = "vulnscan_telemetry_v5";
 
 function buildTargetTelemetry(targetInput) {
   const clean =
@@ -314,7 +314,42 @@ export default function App() {
   useEffect(() => {
     vulnScanApi
       .checkHealth()
-      .then(() => setApiConnected(true))
+      .then(async () => {
+        setApiConnected(true);
+        const [remoteScans, remoteFindings] = await Promise.all([
+          vulnScanApi.listScans().catch(() => []),
+          vulnScanApi.listFindings().catch(() => []),
+        ]);
+        if (Array.isArray(remoteScans) && remoteScans.length > 0) {
+          const syncedRuns = remoteScans.map((s) => {
+            const base = buildTargetTelemetry(s.target);
+            const matchingVulns = remoteFindings.filter((f) =>
+              (f.endpoint || "").includes(s.target)
+            );
+            const activeVulns =
+              matchingVulns.length > 0 ? matchingVulns : base.vulns;
+            const c = activeVulns.filter((f) => f.severity === "CRITICAL").length;
+            const h = activeVulns.filter((f) => f.severity === "HIGH").length;
+            const m = activeVulns.filter((f) => f.severity === "MEDIUM").length;
+            const l = activeVulns.filter(
+              (f) => f.severity === "LOW" || f.severity === "INFO"
+            ).length;
+            const score = Math.max(10, 100 - (c * 20 + h * 10 + m * 4 + l * 1));
+            return {
+              ...base,
+              id: `SCAN-CLOUD-${s.id}`,
+              vulns: activeVulns,
+              counts: { c, h, m, l },
+              score,
+            };
+          });
+          setHistory(syncedRuns);
+          setCurrentScan(syncedRuns[0]);
+          setActiveScope(syncedRuns[0].target);
+          setTargetInput(syncedRuns[0].target);
+          setSelectedReportId(syncedRuns[0].id);
+        }
+      })
       .catch(() => setApiConnected(false));
   }, []);
 
@@ -360,7 +395,9 @@ export default function App() {
       .split("/")[0]
       .split(":")[0];
     if (!isValidLabScope(cleanHost)) {
-      setScopeError("Blocked by Scope Guardrail: Target must be within authorized lab or allowlisted domain scope.");
+      setScopeError(
+        "Blocked by Scope Guardrail: Target must be within authorized lab or allowlisted domain scope."
+      );
       return;
     }
     setScopeError("");
@@ -397,6 +434,8 @@ export default function App() {
           subdomains: sim.subdomains,
         }));
       }
+    } catch (err) {
+      setScopeError(err.message || "DNS reconnaissance failed.");
     } finally {
       setIsScanning(false);
     }
@@ -406,7 +445,9 @@ export default function App() {
   const runLiveWebAudit = async (urlOverride) => {
     const targetUrl = (urlOverride || webUrlInput).trim();
     if (!isValidLabScope(targetUrl)) {
-      setScopeError("Blocked by Scope Guardrail: Web URL must point to an authorized scope target.");
+      setScopeError(
+        "Blocked by Scope Guardrail: Web URL must point to an authorized scope target."
+      );
       return;
     }
     setScopeError("");
@@ -454,7 +495,9 @@ export default function App() {
   // 3. Live SSL/TLS Certificate & Cipher Inspection
   const runLiveSslAudit = async () => {
     if (!isValidLabScope(activeScope)) {
-      setScopeError("Blocked by Scope Guardrail: Target must be within authorized scope.");
+      setScopeError(
+        "Blocked by Scope Guardrail: Target must be within authorized scope."
+      );
       return;
     }
     setScopeError("");
@@ -491,7 +534,9 @@ export default function App() {
   // 4. Live Directory Exposure Scan (/api/dirs/scan)
   const runLiveDirectoryScan = async () => {
     if (!isValidLabScope(activeScope)) {
-      setScopeError("Blocked by Scope Guardrail: Target must be within authorized scope.");
+      setScopeError(
+        "Blocked by Scope Guardrail: Target must be within authorized scope."
+      );
       return;
     }
     setScopeError("");
@@ -520,7 +565,9 @@ export default function App() {
   // 5. Live Passive Security Testing (/api/testing/scan)
   const runLiveSecurityTesting = async () => {
     if (!isValidLabScope(activeScope)) {
-      setScopeError("Blocked by Scope Guardrail: Target must be within authorized scope.");
+      setScopeError(
+        "Blocked by Scope Guardrail: Target must be within authorized scope."
+      );
       return;
     }
     setScopeError("");
@@ -548,11 +595,63 @@ export default function App() {
     }
   };
 
-  // 6. Full Assessment Pipeline across all live FastAPI routes
+  // 6. Live Vulnerability Scanner (/api/vulnerabilities/scan)
+  const runLiveVulnerabilityAudit = async () => {
+    if (!isValidLabScope(activeScope)) {
+      setScopeError(
+        "Blocked by Scope Guardrail: Target must be within authorized scope."
+      );
+      return;
+    }
+    setScopeError("");
+    setIsScanning(true);
+
+    try {
+      if (!apiConnected) {
+        setScopeError(
+          "Backend is currently offline (Sandbox Mode). Start FastAPI or check VITE_API_BASE_URL."
+        );
+        return;
+      }
+      const vulnResp = await vulnScanApi.runVulnerabilityScan({
+        target: activeScope,
+        explicitAuthorization: authorized,
+      });
+      if (Array.isArray(vulnResp?.findings)) {
+        const c = vulnResp.findings.filter((f) => f.severity === "CRITICAL").length;
+        const h = vulnResp.findings.filter((f) => f.severity === "HIGH").length;
+        const m = vulnResp.findings.filter((f) => f.severity === "MEDIUM").length;
+        const l = vulnResp.findings.filter(
+          (f) => f.severity === "LOW" || f.severity === "INFO"
+        ).length;
+        const score = Math.max(10, 100 - (c * 20 + h * 10 + m * 4 + l * 1));
+
+        const updated = {
+          ...currentScan,
+          vulns: vulnResp.findings,
+          counts: { c, h, m, l },
+          score,
+          timestamp: new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC",
+        };
+        setCurrentScan(updated);
+        setHistory((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item))
+        );
+      }
+    } catch (err) {
+      setScopeError(err.message || "Vulnerability scan failed.");
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  // 7. Full Assessment Pipeline across all live FastAPI routes
   const runAssessmentForTarget = async (rawTarget) => {
     const candidate = (rawTarget ?? targetInput).trim();
     if (!authorized) {
-      setScopeError("Please confirm explicit written authorization before starting an assessment.");
+      setScopeError(
+        "Please confirm explicit written authorization before starting an assessment."
+      );
       return;
     }
     if (!isValidLabScope(candidate)) {
@@ -640,9 +739,10 @@ export default function App() {
         }
 
         // 4. Live Vulnerability Audit
-        const vulnResp = await vulnScanApi
-          .runVulnerabilityScan({ target: cleanTarget, explicitAuthorization: true })
-          .catch(() => null);
+        const vulnResp = await vulnScanApi.runVulnerabilityScan({
+          target: cleanTarget,
+          explicitAuthorization: true,
+        });
         if (Array.isArray(vulnResp?.findings)) {
           newRun.vulns = vulnResp.findings;
           newRun.counts = {
@@ -681,7 +781,9 @@ export default function App() {
         if (Array.isArray(testResp?.findings)) {
           newRun.testingFindings = testResp.findings;
         }
-      } catch {}
+      } catch (err) {
+        setScopeError(err.message || "Live backend scan encountered an error.");
+      }
     }
 
     const stages = [
@@ -934,6 +1036,29 @@ export default function App() {
 
         {/* Main Workspace */}
         <main className="flex-1 p-5 overflow-y-auto space-y-5">
+          {/* Mobile Target Bar */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runAssessmentForTarget(targetInput);
+            }}
+            className="md:hidden bg-zinc-950 border border-zinc-900 rounded-lg p-3 flex gap-2"
+          >
+            <input
+              type="text"
+              value={targetInput}
+              onChange={(e) => setTargetInput(e.target.value)}
+              placeholder="Enter target (e.g. scanme.nmap.org)"
+              className="flex-1 bg-black border border-zinc-800 rounded px-3 py-1.5 text-xs font-mono text-cyan-400 outline-none"
+            />
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded bg-cyan-500 text-black font-semibold text-xs cursor-pointer"
+            >
+              Scan
+            </button>
+          </form>
+
           {/* 1. DASHBOARD */}
           {activeModule === "dashboard" && (
             <>
@@ -1544,7 +1669,7 @@ export default function App() {
             </div>
           )}
 
-          {/* 5. VULNERABILITY SCANNER */}
+          {/* 5. VULNERABILITY SCANNER (Wired to POST /api/vulnerabilities/scan) */}
           {activeModule === "vulns" && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1564,15 +1689,25 @@ export default function App() {
                   ))}
                 </div>
 
-                <div className="relative w-full sm:w-72">
-                  <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-2.5" />
-                  <input
-                    type="text"
-                    value={vulnSearch}
-                    onChange={(e) => setVulnSearch(e.target.value)}
-                    placeholder="Filter CVE, title, or endpoint..."
-                    className="w-full bg-zinc-950 border border-zinc-900 focus:border-cyan-500 rounded-md pl-8 pr-3 py-1.5 text-xs text-zinc-200 outline-none"
-                  />
+                <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <div className="relative flex-1 sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={vulnSearch}
+                      onChange={(e) => setVulnSearch(e.target.value)}
+                      placeholder="Filter CVE, title, or endpoint..."
+                      className="w-full bg-zinc-950 border border-zinc-900 focus:border-cyan-500 rounded-md pl-8 pr-3 py-1.5 text-xs text-zinc-200 outline-none"
+                    />
+                  </div>
+                  <button
+                    onClick={runLiveVulnerabilityAudit}
+                    disabled={isScanning}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500 hover:bg-cyan-400 text-black font-semibold text-xs shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>{isScanning ? "Scanning..." : `Scan ${activeScope}`}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1583,7 +1718,7 @@ export default function App() {
                     {currentScan.target}.
                   </div>
                 ) : (
-                  filteredVulns.map((v) => {
+                  filteredVulns.map((v, idx) => {
                     const badgeStyle =
                       v.severity === "CRITICAL"
                         ? "bg-red-950 text-red-400 border-red-800/70"
@@ -1595,7 +1730,7 @@ export default function App() {
 
                     return (
                       <div
-                        key={`${v.id}-${v.endpoint}`}
+                        key={`${v.id}-${v.endpoint}-${idx}`}
                         className="bg-zinc-950 border border-zinc-900 rounded-lg p-4 space-y-2.5"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1638,7 +1773,7 @@ export default function App() {
             </div>
           )}
 
-          {/* 6. DIRECTORY SCANNER (Wired to POST /api/dirs/scan) */}
+          {/* 6. DIRECTORY SCANNER */}
           {activeModule === "dirs" && (
             <div className="bg-zinc-950 border border-zinc-900 rounded-lg overflow-hidden">
               <div className="px-5 py-4 border-b border-zinc-900 flex flex-wrap items-center justify-between gap-2">
@@ -1822,7 +1957,7 @@ export default function App() {
             </div>
           )}
 
-          {/* 8. SECURITY TESTING (Wired to POST /api/testing/scan) */}
+          {/* 8. SECURITY TESTING */}
           {activeModule === "testing" && (
             <div className="space-y-4">
               <div className="bg-emerald-950/20 border border-emerald-800/50 rounded-lg p-4 flex items-start gap-3 text-xs">
@@ -1919,9 +2054,9 @@ export default function App() {
                   <h3 className="text-sm font-semibold text-white">
                     Heuristic Verification Findings ({currentScan.hostname})
                   </h3>
-                  {currentScan.testingFindings.map((item) => (
+                  {currentScan.testingFindings.map((item, idx) => (
                     <div
-                      key={item.title}
+                      key={`${item.title}-${idx}`}
                       className="p-3.5 rounded bg-black border border-zinc-900 space-y-1"
                     >
                       <div className="flex justify-between items-center">
@@ -2111,9 +2246,9 @@ export default function App() {
                     <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-800">
                       3. Technical Vulnerability Findings
                     </h3>
-                    {activeReport.vulns.map((v) => (
+                    {activeReport.vulns.map((v, idx) => (
                       <div
-                        key={`${v.id}-${v.endpoint}`}
+                        key={`${v.id}-${v.endpoint}-${idx}`}
                         className="p-3 rounded border border-zinc-200 bg-zinc-50/60 text-xs space-y-1"
                       >
                         <div className="flex justify-between font-mono text-[11px]">
@@ -2223,11 +2358,9 @@ export default function App() {
               Every scan run dynamically updates all 9 modules (Dashboard,
               Reconnaissance, Port Scanner, Web Scanner, Vulnerabilities,
               Directory Scanner, SSL Analyzer, Security Testing, and Reports)
-              and persists history in your browser. When a FastAPI backend is
-              reachable via{" "}
-              <code className="text-cyan-400">VITE_API_BASE_URL</code>, live
-              Nmap, Web, DNS, SSL/TLS, Vulnerability, Directory, and Passive
-              Testing results automatically populate the workspace.
+              and syncs history across devices when connected to your FastAPI
+              backend via{" "}
+              <code className="text-cyan-400">VITE_API_BASE_URL</code>.
             </p>
           </div>
         </div>

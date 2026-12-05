@@ -1,152 +1,174 @@
-import asyncio
-import json
-import shutil
+import ssl
+import socket
 from typing import Any, Dict, List
 import httpx
 
 
-EXPOSURE_PROBES = [
-    {
-        "path": "/.env",
-        "id": "CVE-2023-28432",
-        "severity": "CRITICAL",
-        "cvss": "9.1",
-        "title": "Publicly Accessible .env Environment Configuration File",
-        "template": "builtin:http/exposures/configs/dotenv-exposure",
-        "remediation": "Remove .env from the web root immediately, rotate all exposed secrets, and block dotfiles in Nginx/Apache.",
-        "match": lambda status, body: status == 200 and ("DB_" in body or "SECRET" in body or "API_KEY" in body or "PASSWORD" in body),
-    },
-    {
-        "path": "/.env.backup",
-        "id": "CVE-2023-28432-BAK",
-        "severity": "HIGH",
-        "cvss": "7.8",
-        "title": "Environment Backup File (.env.backup) Exposed",
-        "template": "builtin:http/exposures/configs/env-file-backup",
-        "remediation": "Delete backup configuration files from public directories and restrict access via web server rules.",
-        "match": lambda status, body: status == 200 and len(body.strip()) > 0 and "<html" not in body.lower(),
-    },
-    {
-        "path": "/openapi.json",
-        "id": "CWE-200-OPENAPI",
-        "severity": "MEDIUM",
-        "cvss": "5.3",
-        "title": "Unauthenticated OpenAPI / Swagger Schema Exposed",
-        "template": "builtin:http/exposures/apis/openapi-schema",
-        "remediation": "Disable docs_url and openapi_url in production FastAPI configurations.",
-        "match": lambda status, body: status == 200 and '"openapi"' in body and '"paths"' in body,
-    },
-    {
-        "path": "/.git/HEAD",
-        "id": "CWE-538-GIT",
-        "severity": "HIGH",
-        "cvss": "7.5",
-        "title": "Exposed Git Repository Metadata (/.git/HEAD)",
-        "template": "builtin:http/exposures/configs/git-config",
-        "remediation": "Block all requests matching /.git/ at the reverse proxy layer.",
-        "match": lambda status, body: status == 200 and "ref: refs/" in body,
-    },
-]
-
-
 async def run_vulnerability_audit(target: str) -> List[Dict[str, Any]]:
-    clean_host = target.strip().replace("http://", "").replace("https://", "").split("/")[0]
-    base_urls = (
+    clean_host = (
+        target.strip()
+        .replace("http://", "")
+        .replace("https://", "")
+        .split("/")[0]
+        .split(":")[0]
+    )
+
+    base_candidates = (
         [target.rstrip("/")]
         if target.startswith(("http://", "https://"))
-        else [f"http://{clean_host}:8000", f"http://{clean_host}", f"https://{clean_host}"]
+        else [f"http://{clean_host}:8000", f"https://{clean_host}", f"http://{clean_host}"]
     )
 
     findings: List[Dict[str, Any]] = []
     active_base = None
+    root_resp = None
 
-    async with httpx.AsyncClient(verify=False, follow_redirects=False, timeout=5.0) as client:
-        for candidate in base_urls:
+    async with httpx.AsyncClient(verify=False, follow_redirects=True, timeout=6.0) as client:
+        for base in base_candidates:
             try:
-                r = await client.get(candidate)
-                active_base = candidate
-                # Check security headers on live response
-                hdrs = {k.lower(): v for k, v in r.headers.items()}
-                if "content-security-policy" not in hdrs:
-                    findings.append({
-                        "id": "CWE-693-CSP",
-                        "severity": "MEDIUM",
-                        "cvss": "5.4",
-                        "endpoint": f"{candidate} (HTTP Headers)",
-                        "title": "Missing Content-Security-Policy (CSP) Header",
-                        "description": f"The HTTP response from {candidate} lacks a Content-Security-Policy header, increasing XSS impact.",
-                        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
-                        "template": "builtin:http/misconfiguration/missing-csp",
-                        "remediation": "Add Content-Security-Policy: default-src 'self'; to your HTTP response headers.",
-                    })
-                if "server" in hdrs:
-                    findings.append({
-                        "id": "CWE-200-BANNER",
-                        "severity": "LOW",
-                        "cvss": "3.1",
-                        "endpoint": f"{candidate} (Server: {hdrs['server']})",
-                        "title": f"Server Version Banner Disclosed ({hdrs['server']})",
-                        "description": "Server software and version details are broadcast in HTTP response headers.",
-                        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
-                        "template": "builtin:http/misconfiguration/server-banner",
-                        "remediation": "Suppress the Server header in Nginx (server_tokens off) or Uvicorn (--no-server-header).",
-                    })
+                resp = await client.get(base)
+                active_base = base
+                root_resp = resp
                 break
             except Exception:
                 continue
 
-        if active_base:
-            for probe in EXPOSURE_PROBES:
-                try:
-                    resp = await client.get(f"{active_base}{probe['path']}")
-                    if probe["match"](resp.status_code, resp.text):
-                        findings.append({
-                            "id": probe["id"],
-                            "severity": probe["severity"],
-                            "cvss": probe["cvss"],
-                            "endpoint": f"{active_base}{probe['path']}",
-                            "title": probe["title"],
-                            "description": f"Probing {active_base}{probe['path']} returned HTTP {resp.status_code} matching sensitive exposure signatures.",
-                            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
-                            "template": probe["template"],
-                            "remediation": probe["remediation"],
-                        })
-                except Exception:
-                    continue
+        if not active_base or root_resp is None:
+            return [
+                {
+                    "id": "INFO-UNREACHABLE",
+                    "severity": "LOW",
+                    "cvss": "0.0",
+                    "endpoint": clean_host,
+                    "title": f"No Reachable HTTP/HTTPS Service Detected on {clean_host}",
+                    "description": (
+                        f"The scanner could not establish an HTTP/HTTPS connection to {clean_host}. "
+                        "If running on Render, ensure the target is publicly reachable (not a local 192.168.x.x/10.x.x.x LAN IP)."
+                    ),
+                    "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N",
+                    "template": "vulnscan:reachability-check",
+                    "remediation": "Verify the target host is online and reachable from the backend server.",
+                }
+            ]
 
-    # Optional: Run real Nuclei CLI if installed on PATH
-    nuclei_bin = shutil.which("nuclei")
-    if nuclei_bin and active_base:
+        headers = {k.lower(): v for k, v in root_resp.headers.items()}
+
+        # 1. Check Server Version Banner Disclosure
+        server_hdr = headers.get("server", "")
+        if any(char.isdigit() for char in server_hdr):
+            findings.append({
+                "id": "CWE-200-BANNER",
+                "severity": "LOW",
+                "cvss": "3.1",
+                "endpoint": f"{active_base} (Server: {server_hdr})",
+                "title": f"Server Software Version Disclosure ({server_hdr})",
+                "description": f"The HTTP response from {clean_host} advertises exact server version metadata ('{server_hdr}').",
+                "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+                "template": "vulnscan:http-server-banner",
+                "remediation": "Configure server_tokens off (Nginx) or strip detailed Server headers at the reverse proxy.",
+            })
+
+        # 2. Check Missing Security Headers (CSP & HSTS)
+        missing_headers = []
+        if "content-security-policy" not in headers:
+            missing_headers.append("Content-Security-Policy")
+        if active_base.startswith("https://") and "strict-transport-security" not in headers:
+            missing_headers.append("Strict-Transport-Security")
+        if "x-content-type-options" not in headers:
+            missing_headers.append("X-Content-Type-Options")
+
+        if missing_headers:
+            findings.append({
+                "id": "CWE-693-HEADERS",
+                "severity": "MEDIUM",
+                "cvss": "5.4",
+                "endpoint": f"{active_base} (HTTP Headers)",
+                "title": f"Missing HTTP Security Headers ({', '.join(missing_headers)})",
+                "description": f"{clean_host} omits recommended browser hardening headers: {', '.join(missing_headers)}.",
+                "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+                "template": "vulnscan:missing-security-headers",
+                "remediation": f"Configure your web server to send {', '.join(missing_headers)} on all responses.",
+            })
+
+        # 3. Check Exposed Sensitive Endpoints (.env, .git/HEAD, openapi.json, /docs)
+        sensitive_probes = [
+            ("/.env", "CVE-2023-28432", "CRITICAL", "9.1", "Exposed Environment Configuration File (/.env)",
+             "The target serves a publicly accessible .env file containing environment configuration.",
+             "Remove .env from the web root, rotate exposed credentials, and block dotfiles."),
+            ("/.git/HEAD", "CWE-538-GIT", "HIGH", "7.5", "Exposed Git Repository Metadata (/.git/HEAD)",
+             "The .git directory is readable over HTTP, risking source code and commit history disclosure.",
+             "Deny all HTTP access to /.git paths in your web server configuration."),
+            ("/openapi.json", "CWE-200-OPENAPI", "MEDIUM", "5.3", "Publicly Accessible OpenAPI Schema (/openapi.json)",
+             "Interactive API schema documentation is exposed without authentication.",
+             "Disable OpenAPI/Swagger routes in production or restrict them behind authentication."),
+        ]
+
+        for path, vuln_id, sev, cvss, title, desc, rem in sensitive_probes:
+            try:
+                probe = await client.get(f"{active_base}{path}", follow_redirects=False)
+                if probe.status_code == 200 and len(probe.content) > 0:
+                    body_sample = probe.text[:200].lower()
+                    is_valid_match = (
+                        (path == "/.env" and "=" in body_sample and "<html" not in body_sample)
+                        or (path == "/.git/HEAD" and "ref:" in body_sample)
+                        or (path == "/openapi.json" and "openapi" in body_sample)
+                    )
+                    if is_valid_match:
+                        findings.append({
+                            "id": vuln_id,
+                            "severity": sev,
+                            "cvss": cvss,
+                            "endpoint": f"{active_base}{path}",
+                            "title": title,
+                            "description": desc,
+                            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                            "template": f"vulnscan:exposure-{path.strip('/.')}",
+                            "remediation": rem,
+                        })
+            except Exception:
+                continue
+
+        # 4. Check Overly Permissive CORS Policy
         try:
-            proc = await asyncio.create_subprocess_exec(
-                nuclei_bin,
-                "-u",
+            cors_resp = await client.get(
                 active_base,
-                "-severity",
-                "critical,high,medium,low",
-                "-jsonl",
-                "-silent",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                headers={"Origin": "https://untrusted-origin-check.example"},
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=45.0)
-            for line in stdout.decode(errors="ignore").splitlines():
-                if not line.strip():
-                    continue
-                data = json.loads(line)
-                info = data.get("info", {})
+            acao = cors_resp.headers.get("access-control-allow-origin", "")
+            acac = cors_resp.headers.get("access-control-allow-credentials", "").lower()
+            if acao == "*" and acac == "true":
                 findings.append({
-                    "id": data.get("template-id", "NUCLEI-FINDING").upper(),
-                    "severity": info.get("severity", "info").upper(),
-                    "cvss": str(info.get("classification", {}).get("cvss-score", "5.0")),
-                    "endpoint": data.get("matched-at", active_base),
-                    "title": info.get("name", "Nuclei Vulnerability Match"),
-                    "description": info.get("description", "Detected by Nuclei template engine."),
-                    "vector": info.get("classification", {}).get("cvss-metrics", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"),
-                    "template": f"nuclei:{data.get('template-id', 'custom')}",
-                    "remediation": info.get("remediation", "Review vendor advisory and apply security patch."),
+                    "id": "CWE-942-CORS",
+                    "severity": "HIGH",
+                    "cvss": "7.4",
+                    "endpoint": f"{active_base} (CORS Headers)",
+                    "title": "Overly Permissive Cross-Origin Resource Sharing (CORS) Policy",
+                    "description": f"{clean_host} allows wildcard origins alongside credentialed requests.",
+                    "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:N/A:N",
+                    "template": "vulnscan:cors-misconfiguration",
+                    "remediation": "Restrict Access-Control-Allow-Origin to an explicit list of trusted domains.",
                 })
         except Exception:
             pass
+
+    # 5. Check TLS Availability if HTTPS wasn't active
+    if not active_base.startswith("https://"):
+        try:
+            with socket.create_connection((clean_host, 443), timeout=3.0) as sock:
+                ctx = ssl.create_default_context()
+                with ctx.wrap_socket(sock, server_hostname=clean_host):
+                    pass
+        except Exception:
+            findings.append({
+                "id": "CWE-319-TLS",
+                "severity": "MEDIUM",
+                "cvss": "5.9",
+                "endpoint": f"{clean_host}:80 (Cleartext HTTP)",
+                "title": "Unencrypted HTTP Transport / No Valid HTTPS Listener on Port 443",
+                "description": f"{clean_host} responded over plaintext HTTP without an active valid TLS certificate on port 443.",
+                "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                "template": "vulnscan:cleartext-http",
+                "remediation": "Provision a valid TLS certificate and redirect all HTTP traffic to HTTPS.",
+            })
 
     return findings
