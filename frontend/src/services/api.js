@@ -1,4 +1,11 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+const isLocalHost =
+  typeof window !== "undefined" &&
+  (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ||
+  (isLocalHost ? "http://127.0.0.1:8000" : "https://vulnscan-yo28.onrender.com")
+).replace(/\/+$/, "");
 
 async function handleResponse(response) {
   const data = await response.json().catch(() => ({}));
