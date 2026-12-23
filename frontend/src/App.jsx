@@ -318,45 +318,67 @@ export default function App() {
   const savedScopes = ["127.0.0.1", "scanme.nmap.org", "testphp.vulnweb.com"];
 
   useEffect(() => {
-    vulnScanApi
-      .checkHealth()
-      .then(async () => {
+    let cancelled = false;
+
+    const connectToBackend = async (attempt = 1) => {
+      try {
+        await vulnScanApi.checkHealth();
+        if (cancelled) return;
         setApiConnected(true);
-        const [remoteScans, remoteFindings] = await Promise.all([
-          vulnScanApi.listScans().catch(() => []),
-          vulnScanApi.listFindings().catch(() => []),
-        ]);
-        if (Array.isArray(remoteScans) && remoteScans.length > 0) {
-          const syncedRuns = remoteScans.map((s) => {
-            const base = buildTargetTelemetry(s.target);
-            const matchingVulns = remoteFindings.filter((f) =>
-              (f.endpoint || "").includes(s.target)
-            );
-            const activeVulns =
-              matchingVulns.length > 0 ? matchingVulns : base.vulns;
-            const c = activeVulns.filter((f) => f.severity === "CRITICAL").length;
-            const h = activeVulns.filter((f) => f.severity === "HIGH").length;
-            const m = activeVulns.filter((f) => f.severity === "MEDIUM").length;
-            const l = activeVulns.filter(
-              (f) => f.severity === "LOW" || f.severity === "INFO"
-            ).length;
-            const score = Math.max(10, 100 - (c * 20 + h * 10 + m * 4 + l * 1));
-            return {
-              ...base,
-              id: `SCAN-CLOUD-${s.id}`,
-              vulns: activeVulns,
-              counts: { c, h, m, l },
-              score,
-            };
-          });
-          setHistory(syncedRuns);
-          setCurrentScan(syncedRuns[0]);
-          setActiveScope(syncedRuns[0].target);
-          setTargetInput(syncedRuns[0].target);
-          setSelectedReportId(syncedRuns[0].id);
+
+        try {
+          const [remoteScans, remoteFindings] = await Promise.all([
+            vulnScanApi.listScans().catch(() => []),
+            vulnScanApi.listFindings().catch(() => []),
+          ]);
+          const safeFindings = Array.isArray(remoteFindings) ? remoteFindings : [];
+          if (Array.isArray(remoteScans) && remoteScans.length > 0 && !cancelled) {
+            const syncedRuns = remoteScans.map((s) => {
+              const base = buildTargetTelemetry(s.target);
+              const matchingVulns = safeFindings.filter((f) =>
+                (f.endpoint || "").includes(s.target)
+              );
+              const activeVulns =
+                matchingVulns.length > 0 ? matchingVulns : base.vulns;
+              const c = activeVulns.filter((f) => f.severity === "CRITICAL").length;
+              const h = activeVulns.filter((f) => f.severity === "HIGH").length;
+              const m = activeVulns.filter((f) => f.severity === "MEDIUM").length;
+              const l = activeVulns.filter(
+                (f) => f.severity === "LOW" || f.severity === "INFO"
+              ).length;
+              const score = Math.max(10, 100 - (c * 20 + h * 10 + m * 4 + l * 1));
+              return {
+                ...base,
+                id: `SCAN-CLOUD-${s.id}`,
+                vulns: activeVulns,
+                counts: { c, h, m, l },
+                score,
+              };
+            });
+            setHistory(syncedRuns);
+            setCurrentScan(syncedRuns[0]);
+            setActiveScope(syncedRuns[0].target);
+            setTargetInput(syncedRuns[0].target);
+            setSelectedReportId(syncedRuns[0].id);
+          }
+        } catch (syncErr) {
+          console.warn("Connected to FastAPI, but failed to sync cloud history:", syncErr);
         }
-      })
-      .catch(() => setApiConnected(false));
+      } catch (err) {
+        console.warn(`Health check attempt ${attempt} failed:`, err);
+        if (!cancelled) {
+          setApiConnected(false);
+          if (attempt < 5) {
+            setTimeout(() => connectToBackend(attempt + 1), 3000);
+          }
+        }
+      }
+    };
+
+    connectToBackend();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -614,10 +636,15 @@ export default function App() {
 
     try {
       if (!apiConnected) {
-        setScopeError(
-          "Backend is currently offline (Sandbox Mode). Start FastAPI or check VITE_API_BASE_URL."
-        );
-        return;
+        try {
+          await vulnScanApi.checkHealth();
+          setApiConnected(true);
+        } catch {
+          setScopeError(
+            "Backend is currently offline (Sandbox Mode). Start FastAPI or check VITE_API_BASE_URL."
+          );
+          return;
+        }
       }
       const vulnResp = await vulnScanApi.runVulnerabilityScan({
         target: activeScope,
@@ -1755,7 +1782,7 @@ export default function App() {
                               {v.id}
                             </span>
                             <span className="text-zinc-500">
-                              • {v.endpoint}
+                              - {v.endpoint}
                             </span>
                           </div>
                           <button
