@@ -75,12 +75,34 @@ class TursoRow(dict):
 class TursoCursor:
     """Minimal sqlite3.Cursor-compatible wrapper for libsql_client results."""
 
-    def __init__(self, result_set: Any):
+    def __init__(self, client: Any = None, result_set: Any = None):
+        self._client = client
+        self._columns: list[str] = []
+        self._rows: list[TursoRow] = []
+        self._index = 0
+        self.lastrowid: Optional[int] = None
+        self.rowcount: int = -1
+        if result_set is not None:
+            self._load_result(result_set)
+
+    def _load_result(self, result_set: Any) -> None:
         self._columns = list(result_set.columns) if getattr(result_set, "columns", None) else []
         self._rows = [TursoRow(self._columns, row) for row in (result_set.rows or [])]
         self._index = 0
-        self.lastrowid: Optional[int] = getattr(result_set, "last_insert_rowid", None)
-        self.rowcount: int = getattr(result_set, "rows_affected", -1)
+        self.lastrowid = getattr(result_set, "last_insert_rowid", None)
+        self.rowcount = getattr(result_set, "rows_affected", -1)
+
+    def execute(self, sql: str, params: Iterable[Any] = ()) -> "TursoCursor":
+        args = list(params) if params else []
+        result = self._client.execute(sql, args)
+        self._load_result(result)
+        return self
+
+    def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]) -> "TursoCursor":
+        stmts = [(sql, list(p)) for p in seq_of_params]
+        if stmts:
+            self._client.batch(stmts)
+        return self
 
     def fetchone(self) -> Optional[TursoRow]:
         if self._index >= len(self._rows):
@@ -101,6 +123,9 @@ class TursoCursor:
         self._index += len(rows)
         return rows
 
+    def close(self) -> None:
+        pass
+
     def __iter__(self):
         return iter(self._rows)
 
@@ -110,17 +135,18 @@ class TursoConnection:
 
     def __init__(self, url: str, auth_token: str):
         self._client = libsql_client.create_client_sync(url=url, auth_token=auth_token)
-        self.row_factory = None  # Kept for compatibility
+        self.row_factory = None
+
+    def cursor(self) -> TursoCursor:
+        return TursoCursor(client=self._client)
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> TursoCursor:
-        args = list(params) if params else []
-        result = self._client.execute(sql, args)
-        return TursoCursor(result)
+        cur = self.cursor()
+        return cur.execute(sql, params)
 
     def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]) -> None:
-        stmts = [(sql, list(p)) for p in seq_of_params]
-        if stmts:
-            self._client.batch(stmts)
+        cur = self.cursor()
+        cur.executemany(sql, seq_of_params)
 
     def executescript(self, script: str) -> None:
         statements = [s.strip() for s in script.split(";") if s.strip()]
@@ -128,7 +154,6 @@ class TursoConnection:
             self._client.execute(stmt)
 
     def commit(self) -> None:
-        # libsql_client executes statements in autocommit mode over HTTP
         pass
 
     def rollback(self) -> None:
