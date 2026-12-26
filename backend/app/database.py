@@ -6,8 +6,17 @@ from typing import Any, Iterable, Optional, Sequence
 DB_PATH = Path(__file__).resolve().parent.parent / "vulnscan.db"
 
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
+if TURSO_DATABASE_URL.startswith("libsql://"):
+    TURSO_DATABASE_URL = TURSO_DATABASE_URL.replace("libsql://", "https://", 1)
+
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 USE_TURSO = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
+
+print(
+    f"[DB] USE_TURSO={USE_TURSO} "
+    f"URL_SET={bool(TURSO_DATABASE_URL)} "
+    f"TOKEN_SET={bool(TURSO_AUTH_TOKEN)}"
+)
 
 if USE_TURSO:
     import libsql_client
